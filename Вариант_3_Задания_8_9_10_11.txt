@@ -1,0 +1,158 @@
+================================================================================
+                    ВАРИАНТ № 3 — ЗАДАНИЯ 8, 9, 10, 11
+                              au-team.irpo
+================================================================================
+
+# ======================== ЗАДАНИЕ 8: Проброс портов ========================
+
+# --- На HQ-RTR ---
+cat <<'EOF' >> /etc/nftables/nftables.nft
+
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat
+        # Веб-приложение на HQ-SRV (8083)
+        tcp dport 8083 dnat to 192.168.113.10:8083
+        # SSH на HQ-SRV (2013)
+        tcp dport 2013 dnat to 192.168.113.10:2013
+    }
+}
+EOF
+
+systemctl restart nftables
+
+
+# --- На BR-RTR ---
+cat <<'EOF' >> /etc/nftables/nftables.nft
+
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat
+        # Docker приложение на BR-SRV (8083)
+        tcp dport 8083 dnat to 192.168.0.30:8083
+        # SSH на BR-SRV (2013)
+        tcp dport 2013 dnat to 192.168.0.30:2013
+    }
+}
+EOF
+
+systemctl restart nftables
+
+
+================================================================================
+# ======================== ЗАДАНИЕ 9: DHCP для HQ-CLI ========================
+================================================================================
+
+apt-get install -y dnsmasq
+
+cat << 'EOF' > /etc/dnsmasq.conf
+port=0
+interface=vlan213
+listen-address=192.168.213.1
+
+dhcp-authoritative
+dhcp-range=192.168.213.10,192.168.213.250,255.255.255.240,6h
+dhcp-option=3,192.168.213.1          # Шлюз = HQ-RTR
+dhcp-option=6,192.168.113.10         # DNS = HQ-SRV
+domain=au-team.irpo
+
+# Исключаем адрес роутера
+dhcp-host=192.168.213.1,ignore
+EOF
+
+systemctl enable --now dnsmasq
+systemctl restart dnsmasq
+
+
+================================================================================
+# ======================== ЗАДАНИЕ 10: DNS (BIND) на HQ-SRV ========================
+================================================================================
+
+apt-get update && apt-get install bind bind-utils -y
+
+echo -e "search au-team.irpo\nnameserver 192.168.113.10" > /etc/net/ifaces/enp7s1/resolv.conf
+
+rndc-confgen -a -c /etc/bind/rndc.key
+
+cat << 'EOF' > /etc/bind/options.conf
+logging { };
+
+options {
+    listen-on { localnets; };
+    forwarders { 77.88.8.7; 77.88.8.3; };
+    recursion yes;
+    allow-recursion { any; };
+    allow-query { any; };
+    dnssec-validation no;
+    directory "/etc/bind/zone";
+    dump-file "/var/run/named/named_dump.db";
+    statistics-file "/var/run/named/named.stats";
+    pid-file none;
+};
+
+zone "au-team.irpo" {
+    type master;
+    file "au-team.irpo";
+};
+
+zone "168.192.in-addr.arpa" {
+    type master;
+    file "168.192.in-addr.arpa";
+};
+EOF
+
+# Прямая зона
+cat << 'EOF' > /etc/bind/zone/au-team.irpo
+$TTL 1D
+@   IN  SOA au-team.irpo. root.au-team.irpo. (
+        2025020600 ; serial
+        12H        ; refresh
+        1H         ; retry
+        1W         ; expire
+        1H         ; ncache
+)
+@       IN  NS  hq-srv.au-team.irpo.
+
+hq-rt   IN  A   192.168.113.1
+hq-srv  IN  A   192.168.113.10
+hq-cli  IN  A   192.168.213.14
+br-rt   IN  A   192.168.0.1
+br-srv  IN  A   192.168.0.30
+EOF
+
+# Reverse зона
+cat << 'EOF' > /etc/bind/zone/168.192.in-addr.arpa
+$TTL 1D
+@   IN  SOA au-team.irpo. root.au-team.irpo. (
+        2025020600 ; serial
+        12H        ; refresh
+        1H         ; retry
+        1W         ; expire
+        1H         ; ncache
+)
+        IN  NS au-team.irpo.
+
+1.113   IN  PTR hq-rt.au-team.irpo.
+10.113  IN  PTR hq-srv.au-team.irpo.
+14.213  IN  PTR hq-cli.au-team.irpo.
+EOF
+
+chown -R named:named /etc/bind/zone/
+systemctl enable --now bind
+systemctl restart bind
+
+# Проверка
+host hq-srv.au-team.irpo
+host br-srv.au-team.irpo
+
+
+================================================================================
+# ======================== ЗАДАНИЕ 11: Часовой пояс ========================
+================================================================================
+
+# На всех устройствах:
+timedatectl set-timezone Europe/Kaliningrad
+
+# Проверка
+timedatectl status
+chronyc sources
